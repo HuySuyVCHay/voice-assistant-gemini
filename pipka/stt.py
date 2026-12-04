@@ -1,7 +1,9 @@
 """Распознавание русской речи без интернета (Vosk) и слово-активатор «ПИПКА»."""
 
 import json
+import math
 import queue
+from array import array
 import threading
 import time
 
@@ -49,6 +51,16 @@ def recognize_online(pcm):
             if alternatives and alternatives[0].get("transcript"):
                 return alternatives[0]["transcript"].strip()
     return ""
+
+
+def audio_level(pcm):
+    """Громкость куска звука от 0 до 1 (для кольца вокруг кубика)."""
+    samples = array("h", bytes(pcm[: len(pcm) // 2 * 2]))
+    if not samples:
+        return 0.0
+    rms = math.sqrt(sum(s * s for s in samples[::4]) / max(1, len(samples[::4])))
+    # обычная речь даёт rms примерно 500–5000: переводим в 0..1 по логарифму
+    return max(0.0, min(1.0, (math.log10(max(rms, 1)) - 2.3) / 1.5))
 
 
 def after_wake(online_text, offline_text):
@@ -145,7 +157,8 @@ class VoiceListener:
     mode «once» — одна фраза по кнопке; mode «wake» — ждёт слово «ПИПКА»."""
 
     def __init__(self, on_status, on_heard, on_text, on_wake, on_error,
-                 on_stopped, is_muted):
+                 on_stopped, is_muted, on_level=None):
+        self.on_level = on_level or (lambda level: None)
         self.on_status = on_status
         self.on_heard = on_heard
         self.on_text = on_text
@@ -239,6 +252,8 @@ class VoiceListener:
                                 audio.get_nowait()
                         except queue.Empty:
                             pass
+                        if not was_muted:
+                            self.on_level(0.0)
                         was_muted = True
                         time.sleep(0.1)
                         continue
@@ -254,6 +269,7 @@ class VoiceListener:
                     except queue.Empty:
                         continue
 
+                    self.on_level(audio_level(data))
                     utterance.extend(data)
                     if len(utterance) > MAX_UTTERANCE:
                         del utterance[:len(utterance) - MAX_UTTERANCE]
@@ -293,6 +309,7 @@ class VoiceListener:
         except Exception as exc:
             self.on_error(f"Микрофон или распознавание не запустились: {exc}")
         finally:
+            self.on_level(0.0)
             if session == self.session:
                 self.on_status("Микрофон выключен.")
             self.on_stopped(session)

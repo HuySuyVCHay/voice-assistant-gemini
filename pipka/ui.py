@@ -4,8 +4,9 @@ import threading
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QObject, QPoint, Signal, QThread, QTimer
-from PySide6.QtGui import QColor, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QAction, QColor, QIcon, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
+    QApplication,
     QMainWindow,
     QWidget,
     QHBoxLayout,
@@ -21,11 +22,14 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QInputDialog,
     QMenu,
+    QSystemTrayIcon,
 )
 
 from pipka import ai, autostart, extras, files, gemini_client, keystore, settings
 from pipka.commands import handle as handle_command, execute_confirmed
-from pipka.config import PROJECT_DIR
+from pipka.config import ASSETS_DIR, PROJECT_DIR
+from pipka.hotkey import HOTKEY_TEXT, GlobalHotkey
+from pipka.mini import MiniWindow
 from pipka.dice import DiceWidget
 from pipka.roulette import RouletteDialog
 from pipka.system import FONT, beep, open_path
@@ -255,6 +259,8 @@ class VoiceBridge(QObject):
     bot_event = Signal(str)
     command_done = Signal(object, object)
     reminder = Signal(str)
+    level = Signal(float)
+    hotkey = Signal()
 
 
 class MainWindow(QMainWindow):
@@ -293,6 +299,7 @@ class MainWindow(QMainWindow):
             on_error=self.bridge.error.emit,
             on_stopped=self.bridge.stopped.emit,
             is_muted=lambda: self.speaker.speaking,
+            on_level=self.bridge.level.emit,
         )
 
         self.setWindowTitle("ПИПКА")
@@ -329,6 +336,16 @@ class MainWindow(QMainWindow):
         self.pill_timer = QTimer(self)
         self.pill_timer.timeout.connect(self.refresh_pills)
         self.pill_timer.start(1000)
+
+        self.really_quit = False
+        self.tray_hint_shown = False
+        self._build_mini()
+        self._build_tray()
+        self.bridge.level.connect(self.on_level)
+        self.bridge.hotkey.connect(self.on_hotkey)
+        self.hotkey = GlobalHotkey(self.bridge.hotkey.emit, on_error=self.bridge.bot_event.emit)
+        if self.hotkey.start():
+            self.add_note(f"Горячая клавиша {HOTKEY_TEXT}: нажми и говори команду, даже когда окно свёрнуто.")
 
     # ---------- построение окна ----------
     def _build_left(self):
@@ -561,6 +578,8 @@ class MainWindow(QMainWindow):
         self.db.add("assistant", text)
         self.add_message("ПИПКА", text)
         self.speak(text)
+        if not self.isVisible():
+            self.mini.show_text(text)
 
     def _begin_stream(self):
         self._clear_welcome()
@@ -588,6 +607,14 @@ class MainWindow(QMainWindow):
             label.setStyleSheet(PILL_ON if on else PILL_OFF)
 
     def refresh_pills(self):
+        listening_now = bool(self.listener.running)
+        self.dice.set_listening(listening_now)
+        if getattr(self, "mini", None) is not None:
+            self.mini.dice.set_listening(listening_now)
+        if getattr(self, "tray_listen", None) is not None:
+            self.tray_listen.blockSignals(True)
+            self.tray_listen.setChecked(self.wake_box.isChecked())
+            self.tray_listen.blockSignals(False)
         has_key = ai.has_key()
         self.set_pill("ai", "ИИ: Gemini" if has_key else "ИИ: нет ключа", has_key)
         listening = bool(self.listener.running)
@@ -734,6 +761,8 @@ class MainWindow(QMainWindow):
         self.check_status()
         self.dice.set_thinking(False)
         self.speak(text)
+        if not self.isVisible():
+            self.mini.show_text(text, 10)
 
     def error(self, message):
         self.db.remove_last_if_user()
@@ -805,6 +834,10 @@ class MainWindow(QMainWindow):
 
     # ---------- голос ----------
     def toggle_mic(self):
+        if self.listener.running and self.listener.mode == "wake":
+            # слушание и так включено: следующую фразу примем как команду
+            self.listen_for_command()
+            return
         if self.listener.running:
             self.listener.stop()
             return
@@ -844,6 +877,107 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self.mini.hide()
+
+    # ---------- трей и мини-кубик ----------
+    def _build_mini(self):
+        self.mini = MiniWindow()
+        self.mini.place_default()
+        self.mini.talk.connect(self.listen_for_command)
+        self.mini.open_main.connect(self.bring_to_front)
+        self.mini.hide_requested.connect(self.mini.hide)
+        self.mini.quit_requested.connect(self.quit_app)
+
+    def _build_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = QIcon(str(ASSETS_DIR / "pipka.png"))
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("ПИПКА — голосовой помощник")
+        menu = QMenu(self)
+        menu.addAction("🎲  Открыть ПИПКУ", self.bring_to_front)
+        menu.addAction("🎤  Сказать команду", self.listen_for_command)
+        self.tray_listen = QAction("Слушать «ПИПКА»", self, checkable=True)
+        self.tray_listen.setChecked(self.wake_box.isChecked())
+        self.tray_listen.toggled.connect(self.wake_box.setChecked)
+        menu.addAction(self.tray_listen)
+        menu.addAction("Показать мини-кубик", self.show_mini)
+        menu.addSeparator()
+        menu.addAction("Выход", self.quit_app)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self.on_tray_click)
+        self.tray.show()
+
+    def on_tray_click(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible() and not self.isMinimized():
+                self.hide_to_background()
+            else:
+                self.bring_to_front()
+
+    def show_mini(self):
+        self.mini.keep_on_screen()
+        self.mini.show()
+        self.mini.raise_()
+
+    def hide_to_background(self):
+        """Окно прячется, ПИПКА продолжает работать: мини-кубик в углу и значок у часов."""
+        self.hide()
+        self.show_mini()
+        if self.tray is not None and not self.tray_hint_shown:
+            self.tray_hint_shown = True
+            self.tray.showMessage("ПИПКА работает в фоне",
+                                  "Кубик в углу экрана: нажми на него и говори. "
+                                  "Выход — правой кнопкой по значку у часов.",
+                                  QSystemTrayIcon.MessageIcon.Information, 5000)
+
+    def closeEvent(self, event):
+        if self.really_quit or self.tray is None:
+            self.shutdown_background()
+            event.accept()
+            return
+        event.ignore()
+        self.hide_to_background()
+
+    def shutdown_background(self):
+        self.hotkey.stop()
+        self.listener.stop()
+        if self.bot is not None:
+            self.bot.stop()
+        self.mini.close()
+        if self.tray is not None:
+            self.tray.hide()
+
+    def quit_app(self):
+        self.really_quit = True
+        self.close()
+        QApplication.instance().quit()
+
+    def listen_for_command(self):
+        """Клик по мини-кубику, Ctrl+Alt+P или 🎤: следующая фраза — команда."""
+        self.dice.interact()
+        self.mini.dice.interact()
+        beep(880, 120)
+        if self.listener.running and self.listener.mode == "wake":
+            self.listener.expect_command(10)
+            self.voice_label.setText("Слушаю команду…")
+            self.mini.show_text("Слушаю команду…")
+        elif not self.listener.running:
+            self.mic_btn.setText("⏹")
+            if self.listener.start("once"):
+                self.mini.show_text("Говори…")
+            else:
+                self.mic_btn.setText("🎤")
+
+    def on_hotkey(self):
+        if not self.isVisible():
+            self.show_mini()
+        self.listen_for_command()
+
+    def on_level(self, level):
+        self.dice.set_level(level)
+        self.mini.dice.set_level(level)
 
     def on_voice_status(self, text):
         self.voice_label.setText(text)
@@ -861,7 +995,12 @@ class MainWindow(QMainWindow):
 
     def on_voice_wake(self):
         self.dice.interact()
-        self.bring_to_front()
+        if self.isVisible():
+            self.bring_to_front()
+        else:
+            self.show_mini()
+            self.mini.dice.interact()
+            self.mini.show_text("Слушаю тебя…")
         self.voice_label.setText("Слушаю тебя…")
         beep(880, 120)
 
@@ -939,7 +1078,13 @@ class MainWindow(QMainWindow):
 
     # ---------- напоминания и Telegram ----------
     def on_reminder(self, text):
-        self.bring_to_front()
+        if self.tray is not None:
+            self.tray.showMessage("ПИПКА напоминает", text, QSystemTrayIcon.MessageIcon.Information, 10000)
+        if self.isVisible():
+            self.bring_to_front()
+        else:
+            self.show_mini()
+            self.mini.show_text("⏰ " + text, 15)
         for _ in range(3):
             beep(988, 180)
             beep(1319, 220)

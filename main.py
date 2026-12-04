@@ -43,6 +43,8 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("ПИПКА")
+    # Закрытие окна прячет ПИПКУ в трей, а не выключает её (выход — через меню трея)
+    app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
 
     icon_path = ASSETS_DIR / "pipka.png"

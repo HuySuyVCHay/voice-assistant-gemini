@@ -1,9 +1,12 @@
 """Всё, что на Windows и Mac делается по-разному: открыть файл, звук, папка данных, шрифт.
 Остальной код зовёт эти функции и не думает, на какой он системе."""
 
+import ctypes
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
@@ -75,3 +78,21 @@ def osascript(script, timeout=10):
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
     return result.returncode == 0, (result.stdout or result.stderr).strip()
+
+
+def uptime_seconds():
+    """Сколько секунд компьютер включён. None, если узнать не получилось."""
+    try:
+        if IS_WINDOWS:
+            ticks = ctypes.windll.kernel32.GetTickCount64
+            ticks.restype = ctypes.c_uint64
+            return ticks() // 1000
+        if IS_MAC:
+            out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            boot = re.search(r"sec\s*=\s*(\d+)", out)
+            return int(time.time()) - int(boot.group(1)) if boot else None
+        with open("/proc/uptime", encoding="utf-8") as file:
+            return int(float(file.read().split()[0]))
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None

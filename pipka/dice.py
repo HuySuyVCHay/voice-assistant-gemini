@@ -132,11 +132,17 @@ class DiceWidget(QWidget):
 
     rolled = Signal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, compact=False):
         super().__init__(parent)
-        self.setMinimumSize(200, 210)
-        self.setMaximumSize(260, 250)
+        if compact:
+            self.setFixedSize(150, 160)
+        else:
+            self.setMinimumSize(200, 210)
+            self.setMaximumSize(260, 250)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.listening = False
+        self.level = 0.0
+        self.target_level = 0.0
 
         self.value = random.randint(1, 6)
         self.state = "idle"          # idle | roll | air | land
@@ -169,6 +175,16 @@ class DiceWidget(QWidget):
             self.value = random.randint(1, 6)
             self.spin = (random.choice((1, 2)), random.choice((1, 2)), 0)
 
+    def set_listening(self, active):
+        """Микрофон включён — вокруг кубика тихое зелёное кольцо."""
+        self.listening = active
+        if not active:
+            self.target_level = 0.0
+
+    def set_level(self, level):
+        """Громкость голоса 0..1: кольцо становится золотым и пульсирует."""
+        self.target_level = max(self.target_level, level)
+
     def mousePressEvent(self, event):
         self.interact()
 
@@ -186,8 +202,10 @@ class DiceWidget(QWidget):
         self.rolled.emit(self.value)
 
     def tick(self):
-        if self.window().isMinimized():
+        if self.window().isMinimized() or not self.isVisible():
             return
+        self.level += (self.target_level - self.level) * 0.25
+        self.target_level *= 0.96
         now = time.time()
         if self.state == "roll" and now - self.t0 >= ROLL_TIME:
             self._finish()
@@ -250,6 +268,21 @@ class DiceWidget(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(shadow))
         painter.drawEllipse(QPointF(w / 2, ground), unit * (1.7 - 0.6 * lift), unit * (0.42 - 0.15 * lift))
+
+        # Кольцо микрофона: зелёное — слушаю тишину, золотое и шире — слышу голос
+        if self.listening:
+            level = self.level
+            pulse = 0.5 + 0.5 * math.sin(time.time() * 3)
+            radius = unit * (2.05 + 0.25 * pulse * (1 - level) + 0.7 * level)
+            green, gold = (79, 209, 139), (232, 182, 76)
+            color = tuple(int(g + (o - g) * level) for g, o in zip(green, gold))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(*color, int(70 + 170 * level)), 2 + 5 * level))
+            painter.drawEllipse(QPointF(cx, cy), radius, radius * 0.92)
+            if level > 0.15:
+                painter.setPen(QPen(QColor(*gold, int(80 * level)), 1.5))
+                painter.drawEllipse(QPointF(cx, cy), radius * 1.18, radius * 1.1)
+            painter.setPen(Qt.PenStyle.NoPen)
 
         # Мягкое золотое свечение, когда кубик в движении
         if self.state != "idle":
